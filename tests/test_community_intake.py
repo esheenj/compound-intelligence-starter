@@ -2,13 +2,14 @@ import contextlib
 import io
 import urllib.error
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from src.compound_intelligence.community_intake import (
-    EXPANDED_PUBLIC_REPOS, PUBLIC_REPOS, fetch_public_issues, main, report, summarize,
+    _NoRedirect, EXPANDED_PUBLIC_REPOS, PUBLIC_REPOS, fetch_public_issues, main, report, summarize,
 )
 
 
@@ -133,7 +134,7 @@ class FeedbackTests(unittest.TestCase):
                 target.write_text("previous evidence", encoding="utf-8")
                 self.assertEqual(main(["--fixture", str(src), "--output", str(target)]), 2)
                 self.assertEqual(target.read_text(), "previous evidence")
-        with patch("src.compound_intelligence.community_intake.urllib.request.urlopen") as opened:
+        with patch.dict(os.environ, {"GITHUB_TOKEN": ""}), patch("src.compound_intelligence.community_intake.urllib.request.urlopen") as opened:
             opened.return_value.__enter__.return_value.read.return_value = (
                 "[" + duplicate_number + "]").encode()
             with self.assertRaisesRegex(ValueError, "duplicate JSON field"):
@@ -155,6 +156,38 @@ class FeedbackTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), first)
             self.assertFalse(json.loads(first)["automated_code_changes"])
 
+
+
+    def test_job_token_uses_only_allowlisted_api_and_disables_redirects(self):
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "fictional-token"}), patch(
+                "src.compound_intelligence.community_intake.urllib.request.build_opener") as builder:
+            builder.return_value.open.return_value.__enter__.return_value.read.return_value = b"[]"
+            self.assertEqual(fetch_public_issues(PUBLIC_REPOS[0]), [])
+            handler = builder.call_args.args[0]
+            self.assertIsInstance(handler, _NoRedirect)
+            request = builder.return_value.open.call_args.args[0]
+            self.assertEqual(request.full_url,
+                "https://api.github.com/repos/" + PUBLIC_REPOS[0] + "/issues?state=open&per_page=30")
+            self.assertEqual(request.get_header("Authorization"), "Bearer fictional-token")
+            self.assertEqual(builder.return_value.open.call_args.kwargs["timeout"], 12)
+            self.assertIsNone(handler.redirect_request(request, None, 302, "moved", {},
+                                                      "https://example.invalid/steal"))
+            builder.reset_mock()
+            with self.assertRaises(ValueError):
+                fetch_public_issues("esheenj/agent-job-runner")
+            builder.assert_not_called()
+
+    def test_invalid_token_is_rejected_before_request_without_disclosing_it(self):
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "fictional" + chr(10) + "secret"}), patch(
+                "src.compound_intelligence.community_intake.urllib.request.build_opener") as builder:
+            captured = io.StringIO()
+            with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(captured):
+                target = Path(tmp) / "out.json"
+                self.assertEqual(main(["--live", "--output", str(target)]), 2)
+                self.assertFalse(target.exists())
+            builder.assert_not_called()
+            self.assertNotIn("secret", captured.getvalue())
+            self.assertEqual(json.loads(captured.getvalue())["error_type"], "ValueError")
 
 if __name__ == "__main__":
     unittest.main()
