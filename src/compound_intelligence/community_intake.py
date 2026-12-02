@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import urllib.error
 import urllib.request
@@ -75,6 +76,12 @@ def summarize(repo: str, payload: list) -> dict:
             "interpretation": "NONE", "safe_to_execute": False}
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never forward a job token to a redirected URL."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def fetch_public_issues(repo: str) -> list:
     if repo not in PUBLIC_REPOS:
         raise ValueError("unlisted repository")
@@ -82,7 +89,14 @@ def fetch_public_issues(repo: str) -> list:
     request = urllib.request.Request(
         url, headers={"Accept": "application/vnd.github+json",
                       "User-Agent": "compound-intelligence-starter-community-intake"})
-    with urllib.request.urlopen(request, timeout=12) as response:
+    token = os.environ.get("GITHUB_TOKEN", "")
+    open_request = urllib.request.urlopen
+    if token:
+        if any(ord(char) < 33 or ord(char) > 126 for char in token):
+            raise ValueError("invalid token format")
+        request.add_header("Authorization", "Bearer " + token)
+        open_request = urllib.request.build_opener(_NoRedirect()).open
+    with open_request(request, timeout=12) as response:
         raw = response.read(MAX_RESPONSE + 1)
     if len(raw) > MAX_RESPONSE:
         raise ValueError("remote response exceeds size bound")
